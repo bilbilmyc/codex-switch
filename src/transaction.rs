@@ -20,7 +20,7 @@ use crate::domain::{Activation, ProfileContext, ProfileId};
 use crate::durable_fs::{self, DurableFsError};
 use crate::legacy_usage::{LegacyUsageHistory, LegacyUsageObservation};
 use crate::paths::AppPaths;
-use crate::{codex_config::patch_model_catalog_path, model_catalog};
+use crate::{codex_config::patch_model_catalog_path, model_catalog, models};
 
 const TRANSACTION_SCHEMA_VERSION: u32 = 1;
 const STATE_SCHEMA_VERSION: u32 = 1;
@@ -286,10 +286,13 @@ impl TransactionManager {
             .context
             .and_then(|context| context.model_context_window)
             .unwrap_or(model_catalog::DEFAULT_CONTEXT_WINDOW);
-        let generated_catalog = model_catalog::merge_model_catalog_with_window(
+        let relay_models =
+            models::cached_model_ids(&self.paths.model_cache_dir, activation.profile_id);
+        let generated_catalog = model_catalog::merge_relay_catalog(
             existing_catalog,
             cached_catalog.as_deref(),
             &activation.model,
+            &relay_models,
             window,
         )
         .map_err(TransactionError::ModelCatalog)?;
@@ -448,9 +451,8 @@ impl TransactionManager {
             current.catalog.as_deref(),
             actual_projection.config.model.as_deref(),
         ) {
-            (Some(existing), Some(model)) => model_catalog::merge_model_catalog_with_window(
-                Some(existing),
-                None,
+            (Some(existing), Some(model)) => model_catalog::update_applied_window(
+                existing,
                 model,
                 settings
                     .model_context_window
@@ -2572,6 +2574,41 @@ requires_openai_auth = true
     }
 
     #[test]
+    fn context_only_updates_use_the_applied_list_even_if_the_cache_changes_or_breaks() {
+        let (_temp, paths, manager) = fixture();
+        let selected = activation("relay-a");
+        let cache = |model: &str| {
+            models::save_cache(
+                &paths.model_cache_dir,
+                &models::ModelCache::new(selected.profile_id, vec![model.into()]),
+            )
+            .unwrap();
+        };
+        cache("a-extra");
+        manager.apply(&selected, ConflictPolicy::Reject).unwrap();
+        cache("pending-b");
+        for window in [192_000, 256_000] {
+            manager
+                .update_context(ContextSettings {
+                    model_context_window: Some(window),
+                    ..Default::default()
+                })
+                .unwrap();
+            let catalog: serde_json::Value =
+                serde_json::from_slice(&fs::read(&paths.managed_model_catalog).unwrap()).unwrap();
+            assert_eq!(catalog["models"].as_array().unwrap().len(), 2);
+            assert_eq!(catalog["models"][0]["slug"], "relay-a");
+            assert_eq!(catalog["models"][1]["slug"], "a-extra");
+            assert_eq!(catalog["models"][1]["context_window"], window);
+            fs::write(
+                models::cache_path(&paths.model_cache_dir, selected.profile_id),
+                b"bad json",
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
     fn restoring_a_backup_removes_a_catalog_created_by_a_supported_model() {
         let (_temp, paths, manager) = fixture();
 
@@ -2667,9 +2704,9 @@ requires_openai_auth = true
         let catalog: serde_json::Value =
             serde_json::from_slice(&fs::read(&paths.managed_model_catalog).unwrap()).unwrap();
         assert_eq!(catalog["models"].as_array().unwrap().len(), 2);
-        assert_eq!(catalog["models"][0]["slug"], "gpt-99-test");
-        assert_eq!(catalog["models"][0]["context_window"], 128_000);
-        assert_eq!(catalog["models"][1]["slug"], "gpt-100-test");
+        assert_eq!(catalog["models"][0]["slug"], "gpt-100-test");
+        assert_eq!(catalog["models"][1]["slug"], "gpt-99-test");
+        assert_eq!(catalog["models"][1]["context_window"], 128_000);
         assert_eq!(
             fs::read(paths.codex_dir.join("models_cache.json")).unwrap(),
             bytes

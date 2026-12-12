@@ -1,10 +1,14 @@
-export type ProfileDraft = {
-  name: string;
+export type ModelLookup = {
   baseUrl: string;
   apiKey?: string;
   clearApiKey?: boolean;
+};
+
+export type ProfileDraft = ModelLookup & {
+  name: string;
   model: string;
   reviewModel?: string;
+  fetchedModels?: string[];
 };
 
 export type ProfileApplyState =
@@ -159,6 +163,7 @@ export type ContextView = ContextDraft & {
   summary: string;
   isActive: boolean;
   syncState: "synced" | "unsynced" | "saved_for_switch" | "inherited_live";
+  catalogPending?: boolean;
   status: string;
   budget: {
     recentSession: string;

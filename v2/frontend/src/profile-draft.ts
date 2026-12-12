@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { ProfileDraft } from "./types";
+import type { ModelLookup, ProfileDraft } from "./types";
 
 export const profileSchema = z.object({
   name: z.string().trim().min(1, "请输入中转站名称"),
@@ -12,7 +12,7 @@ export const profileSchema = z.object({
     }),
   apiKey: z.string().optional(),
   clearApiKey: z.boolean().optional(),
-  model: z.string().trim().min(1, "请输入默认模型"),
+  model: z.string().trim().min(1, "请选择或输入默认模型"),
   reviewModel: z.string().optional(),
 });
 
@@ -26,6 +26,13 @@ export const emptyProfileForm: ProfileFormValues = {
   model: "",
   reviewModel: "",
 };
+
+export function modelLookup(values: ModelLookup, hasSavedKey = false): ModelLookup | undefined {
+  const url = profileSchema.shape.baseUrl.safeParse(values.baseUrl);
+  const apiKey = values.apiKey?.trim() || undefined;
+  if (!url.success || values.clearApiKey || (!apiKey && !hasSavedKey)) return undefined;
+  return { baseUrl: url.data, apiKey };
+}
 
 export function toProfileDraft(values: ProfileFormValues): ProfileDraft {
   return {

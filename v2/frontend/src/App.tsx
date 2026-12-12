@@ -4,7 +4,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Activity,
+  ChartColumn,
   Check,
+  ChevronDown,
   ChevronRight,
   CircleCheck,
   CircleAlert,
@@ -13,6 +15,8 @@ import {
   Download,
   History,
   KeyRound,
+  LayoutGrid,
+  Link2,
   LogIn,
   MoreHorizontal,
   Pencil,
@@ -24,6 +28,8 @@ import {
   Search,
   Send,
   Server,
+  Settings2,
+  ShieldCheck,
   Trash2,
   Upload,
   X,
@@ -31,6 +37,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useForm } from "react-hook-form";
 import { api } from "./api";
+import { ModelInput } from "./ModelInput";
 import { StatusIcon } from "./StatusIcon";
 import { BackupCenterDialog, formatBackupLocalTime } from "./BackupCenterDialog";
 import {
@@ -40,6 +47,7 @@ import {
 } from "./deep-validation";
 import {
   emptyProfileForm,
+  modelLookup,
   profileSchema,
   toProfileDraft,
   type ProfileFormValues,
@@ -88,6 +96,8 @@ const defaultContext: ContextDraft = {
   windowK: "128",
   compactPercent: 80,
 };
+
+const switchMark = "/favicon.ico";
 
 function isTauriRuntime() {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -250,6 +260,8 @@ export default function App() {
     onSuccess: async (profile) => {
       invalidateRouteAudit();
       await refresh();
+      setProfileQuery("");
+      setPage("relay");
       setSelectedId(profile.id);
       setQuickModelDraft(null);
       setProfileDirty(false);
@@ -267,6 +279,7 @@ export default function App() {
       clearDeepValidation(profile.id);
       await refresh();
       await refreshModelCache(profile.id);
+      await refreshContext();
       setSelectedId(profile.id);
       setQuickModelDraft(null);
       setProfileDirty(false);
@@ -317,7 +330,7 @@ export default function App() {
     onSuccess: async (profile) => {
       invalidateRouteAudit();
       setDeepValidationChecks({});
-      await refresh();
+      await Promise.all([refresh(), refreshModelCache(profile.id), refreshRouteContext()]);
       setSelectedId(profile.id);
       setQuickModelDraft(null);
       setConnectionChecks({});
@@ -372,21 +385,17 @@ export default function App() {
     },
     onMutate: (profile) => {
       invalidateRouteAudit();
+      setNotice(null);
       const connection: ConnectionCheck = { state: "checking" };
       storeConnectionCheck(profile.id, connection);
     },
     onSuccess: ({ profileId, connection }) => {
       storeConnectionCheck(profileId, connection);
-      setNotice({
-        tone: "success",
-        text: `连接正常，已获取 ${connection.models.models.length} 个模型`,
-      });
     },
     onError: (error, profile) => {
       const message = messageFor(error);
       const connection: ConnectionCheck = { state: "error", checkedAt: Date.now(), message };
       storeConnectionCheck(profile.id, connection);
-      setNotice({ tone: "error", text: `连接检查失败：${message}` });
     },
   });
   const deepValidateProfile = useMutation({
@@ -511,7 +520,7 @@ export default function App() {
     }
     if (response.kind === "imported_current") {
       invalidateRouteAudit();
-      await refresh();
+      await Promise.all([refresh(), refreshModelCache(response.profile.id), refreshRouteContext()]);
       setSelectedId(response.profile.id);
       setQuickModelDraft(null);
       setConnectionChecks({});
@@ -588,6 +597,7 @@ export default function App() {
       return;
     }
     setSelectedId(id);
+    setNotice(null);
     setQuickModelDraft(null);
     setContextDirty(false);
     setPage("relay");
@@ -638,10 +648,7 @@ export default function App() {
     if (busy || !selectedProfile) return;
     clearDeepValidation(selectedProfile.id);
     setQuickModelDraft({ profileId: selectedProfile.id, value });
-    setNotice({
-      tone: "warning",
-      text: value.trim() ? "默认模型有未保存修改" : "默认模型不能为空，请填写模型 ID 或撤销修改",
-    });
+    setNotice(null);
   }
 
   function resetQuickModel() {
@@ -652,6 +659,7 @@ export default function App() {
 
   function changePage(next: Page) {
     if (next !== "relay" && !ensureQuickModelSaved()) return;
+    if (page !== next && notice?.tone === "success") setNotice(null);
     setPage(next);
   }
 
@@ -871,8 +879,9 @@ export default function App() {
   }
 
   function storeConnectionCheck(profileId: string, connection: ConnectionCheck) {
-    if (connection.state === "success") {
+    if (connection.state === "success" && connection.models) {
       queryClient.setQueryData(["model-cache", profileId], connection.models);
+      void queryClient.invalidateQueries({ queryKey: ["context", profileId] });
     }
     setConnectionChecks((checks) => ({ ...checks, [profileId]: connection }));
   }
@@ -917,7 +926,7 @@ export default function App() {
     saveContext.isPending ||
     exportUsage.isPending ||
     checkApplied.isPending;
-  const canSaveContext = contextDirty || context.data?.syncState === "unsynced";
+  const canSaveContext = contextDirty || (context.data?.syncState === "unsynced" && !context.data.catalogPending);
   const modalOpen = Boolean(
     editorSession
       || confirmation
@@ -984,47 +993,45 @@ export default function App() {
     };
   }, [busy, contextDirty, profileDirty, quickModelDirty]);
 
+  const currentRoute = bootstrap.isPending ? "正在读取…" : bootstrap.error ? "读取失败"
+    : officialLoginActive ? "ChatGPT 官方" : activeProfile?.name ?? "其他 Codex 配置";
+  const isApplied = selectedProfile?.applyState === "applied";
+  const needsSync = isApplied && context.data?.syncState === "unsynced";
+  const showSwitch = selectedProfile && !quickModelDirty && (!isApplied || needsSync || context.isError);
   return (
     <main className="legacy-app-shell">
       <aside className="legacy-sidebar" aria-label="中转站">
-        <header className="legacy-sidebar-title">
-          <strong>中转站 <span>{profiles.length}</span></strong>
-          <button
-            className="legacy-icon-button on-dark"
-            type="button"
-            title="新建中转站"
-            aria-label="新建中转站"
-            disabled={busy}
-            onClick={() => openProfileEditor("create")}
-          >
-            <Plus size={17} />
-          </button>
+        <header className="switch-brand">
+          <img src={switchMark} width={32} height={32} alt="" />
+          <strong>Codex Switch</strong>
         </header>
-        <div className={`legacy-official-login ${officialLoginActive ? "current" : ""}`}>
-          <button
-            type="button"
-            disabled={bootstrap.isPending || Boolean(bootstrap.error) || busy || officialLoginActive}
-            aria-label={officialLoginActive ? "官方登录为当前配置" : "切换到官方登录"}
-            title="切换到 ChatGPT 官方登录，当前配置会自动备份"
-            onClick={() => { if (ensureWorkspaceSaved()) prepareOfficialLogin.mutate(); }}
-          >
-            <LogIn size={17} />
-            <span><strong>ChatGPT 官方</strong><small>使用 ChatGPT 账号登录</small></span>
-            <em>{prepareOfficialLogin.isPending ? "切换中" : officialLoginActive ? "当前" : "切换"}</em>
-          </button>
-        </div>
-        <div className="legacy-sidebar-search">
-          <Search size={15} />
+        <button className="switch-add legacy-command-button primary" type="button" disabled={busy} onClick={() => openProfileEditor("create")}>
+          <Plus size={17} />新建中转站
+        </button>
+        <div className="switch-search">
+          <Search size={16} />
           <input
             aria-label="搜索中转站"
-            placeholder="搜索名称、模型或地址"
+            placeholder="搜索中转站"
             value={profileQuery}
             onChange={(event) => setProfileQuery(event.target.value)}
           />
           <button type="button" title="快速切换" aria-label="快速切换" onClick={requestQuickSwitcher}>
-            <Route size={15} />
+            <kbd>{navigator.platform.includes("Mac") ? "⌘ K" : "Ctrl K"}</kbd>
           </button>
         </div>
+        <button className={`switch-official ${officialLoginActive ? "current" : ""}`}
+          type="button"
+          disabled={bootstrap.isPending || Boolean(bootstrap.error) || busy || officialLoginActive}
+          aria-label={officialLoginActive ? "官方登录为当前配置" : "切换到官方登录"}
+          title="切换到 ChatGPT 官方登录，当前配置会自动备份"
+          onClick={() => { if (ensureWorkspaceSaved()) prepareOfficialLogin.mutate(); }}
+        >
+          <LogIn size={17} />
+          <strong>ChatGPT 官方</strong>
+          <span>{prepareOfficialLogin.isPending ? "切换中" : officialLoginActive ? "使用中" : "切换"}</span>
+        </button>
+        <div className="switch-list-title">我的中转站 <span>{profiles.length}</span></div>
         {profiles.length === 0 ? (
           <div className="legacy-empty-sidebar">
             <strong>还没有中转站</strong>
@@ -1062,8 +1069,8 @@ export default function App() {
                 className={`legacy-profile-row ${selectedProfile?.id === profile.id ? "selected" : ""}`}
                 key={profile.id}
               >
-                <button className="legacy-profile-select" type="button" disabled={busy} aria-label={`查看 ${profile.name}`} onClick={() => selectProfile(profile.id)}>
-                  <span className={`legacy-profile-health ${profileHealthClass(profile, connection)}`} />
+                <button className="legacy-profile-select" type="button" disabled={busy} aria-current={selectedProfile?.id === profile.id ? "true" : undefined} aria-label={`查看 ${profile.name}`} onClick={() => selectProfile(profile.id)}>
+                  <span className={`switch-provider-icon ${profileHealthClass(profile, connection)}`}><Server size={16} /></span>
                   <span className="legacy-profile-copy">
                     <strong>{profile.name}</strong>
                     <small>{profile.model || "未设置模型"}</small>
@@ -1077,20 +1084,19 @@ export default function App() {
                   aria-label={profile.applyState === "applied" ? `${profile.name} 为当前配置` : `切换到 ${profile.name}`}
                   title={profileConfigurationIssue(profile) ?? undefined}
                   onClick={() => switchProfile(profile.id)}
-                >{profile.applyState === "applied" ? <><Check size={12} />当前</> : "切换"}</button>
+                >{profile.applyState === "applied" ? <Check size={17} /> : "切换"}</button>
               </div>;
             })}
           </nav>
         )}
         <footer className="legacy-sidebar-footer">
-          <span>切换前自动备份</span>
+          <button type="button" disabled={bootstrap.isPending || busy} onClick={() => { if (!ensureWorkspaceSaved()) return; prepareBackupRestore.reset(); setBackupCenterOpen(true); }}><History size={16} />备份与恢复</button>
           <details className="legacy-more-menu" onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) event.currentTarget.open = false; }} onClick={(event) => { if ((event.target as Element).closest("button")) event.currentTarget.open = false; }}>
             <summary aria-label="更多功能"><MoreHorizontal size={17} />更多</summary>
             <div>
               <button type="button" disabled={busy} onClick={() => { if (ensureWorkspaceSaved()) importCurrent.mutate(); }}><Download size={14} />从 Codex 导入中转站</button>
               <button type="button" disabled={busy} onClick={() => { if (ensureWorkspaceSaved()) importProfiles.mutate(); }}><Upload size={14} />从文件导入</button>
               <button type="button" disabled={profiles.length === 0 || busy} onClick={() => { if (ensureWorkspaceSaved()) setConfirmAction("export"); }}><Download size={14} />导出中转站</button>
-              <button type="button" disabled={bootstrap.isPending || busy} onClick={() => { if (!ensureWorkspaceSaved()) return; prepareBackupRestore.reset(); setBackupCenterOpen(true); }}><History size={14} />备份与恢复</button>
               <button type="button" disabled={profiles.length === 0 || (busy && !routeAuditBusy)} onClick={openRouteAudit}><Activity size={14} />检查全部中转站</button>
               <button type="button" disabled={!selectedProfile || busy} onClick={() => { if (selectedProfile) checkApplied.mutate(selectedProfile); }}><CircleCheck size={14} />检查当前配置</button>
               {officialLoginActive && <button type="button" disabled={busy} onClick={() => { if (ensureWorkspaceSaved()) prepareOfficialLogin.mutate(); }}><LogIn size={14} />重新设置官方登录</button>}
@@ -1100,29 +1106,29 @@ export default function App() {
       </aside>
 
       <section className={`legacy-main ${selectedProfile ? "" : "is-empty"}`}>
-        <div className="legacy-current-config" aria-label="当前 Codex 配置">
-          <span className={`legacy-current-dot ${officialLoginActive || activeProfile ? "active" : ""}`} />
-          <span>当前配置</span>
-          <strong>{bootstrap.isPending ? "正在读取…" : bootstrap.error ? "读取失败" : officialLoginActive ? "ChatGPT 官方" : activeProfile?.name ?? "其他 Codex 配置"}</strong>
-          <small>选择中转站旁的“切换”即可使用</small>
-        </div>
         {!selectedProfile ? (
           <div className="legacy-empty-main">
-            <strong>{profiles.length === 0 ? "创建一个中转站" : "选择一个中转站"}</strong>
-            <span>{profiles.length === 0 ? "填写连接信息后保存" : "查看当前连接、上下文和用量"}</span>
-            {profiles.length === 0 && <button className="legacy-command-button primary" type="button" onClick={() => openProfileEditor("create")}><Plus size={15} />新建中转站</button>}
+            <img src={switchMark} width={48} height={48} alt="" />
+            <strong>{bootstrap.error ? "无法读取中转站" : bootstrap.isPending ? "正在读取配置…" : "添加第一个中转站"}</strong>
+            <span>当前配置 · {currentRoute}</span>
+            {bootstrap.error ? <button type="button" className="legacy-command-button" onClick={() => void refresh()}>重试</button>
+              : !bootstrap.isPending && <button className="legacy-command-button primary" type="button" onClick={() => openProfileEditor("create")}><Plus size={15} />新建中转站</button>}
           </div>
         ) : (
           <>
             <header className="legacy-profile-header">
-              <div className="legacy-profile-heading">
-                <span className={`legacy-profile-kicker ${quickModelDirty ? "warning" : selectedApplyState!.tone}`}>{quickModelDirty ? "默认模型有未保存修改" : selectedApplyState!.kicker}</span>
-                <strong>{selectedProfile.name || "未命名中转站"}</strong>
-                <span>{selectedProfile.baseUrl || "未设置接口地址"}</span>
+              <div className="switch-heading">
+                <h1 title={selectedProfile.name}>{selectedProfile.name || "未命名中转站"}</h1>
+                <span className={`switch-state ${quickModelDirty || needsSync ? "warning" : selectedApplyState!.tone}`} title={selectedApplyState!.routeDetail}>
+                  {quickModelDirty ? "模型待保存" : needsSync ? "待更新" : isApplied ? "使用中"
+                    : selectedProfile.applyState === "inactive" ? `当前使用 ${currentRoute}` : selectedApplyState!.badge}
+                </span>
               </div>
               <div className="legacy-header-actions">
                 <ProfileTools profile={selectedProfile} busy={busy} onEdit={() => openProfileEditor("edit")} onDuplicate={() => { if (ensureWorkspaceSaved()) duplicateProfile.mutate(selectedProfile.id); }} onDelete={() => { if (ensureWorkspaceSaved()) setConfirmAction("delete"); }} />
-                <button className="legacy-command-button primary legacy-apply-button" type="button" disabled={busy || context.isLoading || (selectedProfile.applyState === "applied" && !quickModelDirty && context.data?.syncState === "synced")} onClick={applySelectedProfile}>{selectedProfile.applyState === "applied" && !quickModelDirty && context.data?.syncState === "synced" ? <CircleCheck size={15} /> : <Route size={15} />}{prepareApply.isPending ? "正在切换…" : quickModelDirty ? "保存并切换" : profileConfigurationIssue(selectedProfile) ? "完善配置" : selectedProfile.applyState === "applied" && context.data?.syncState !== "synced" ? "更新当前配置" : selectedApplyState!.action}</button>
+                {showSwitch && <button className="legacy-command-button primary legacy-apply-button" type="button" disabled={busy || context.isLoading} onClick={applySelectedProfile}>
+                  <Route size={15} />{prepareApply.isPending ? "正在切换…" : profileConfigurationIssue(selectedProfile) ? "完善配置" : isApplied ? "更新当前配置" : selectedApplyState!.action}
+                </button>}
               </div>
             </header>
             <nav className="legacy-tabs" aria-label="中转站详情">
@@ -1135,14 +1141,14 @@ export default function App() {
               {page === "context" && <ContextPage context={context.data} draft={contextDraft} dirty={contextDirty} loading={context.isLoading} onChange={(next) => { setContextDraft(next); setContextDirty(true); }} />}
               {page === "usage" && <UsagePage usage={usage.data} loading={usage.isLoading} error={usage.error} period={usagePeriod} onPeriod={setUsagePeriod} />}
             </section>
-            <footer className="legacy-statusbar">
+            <footer className={`legacy-statusbar ${page === "relay" && !notice && !busy ? "resting" : ""}`}>
               <div className={`legacy-status ${notice?.tone ?? "idle"}`} role="status">
-                <StatusIcon busy={busy || usage.isFetching || checkConnection.isPending} tone={notice?.tone} />
+                {page === "relay" && !notice && !busy && !quickModelDirty ? <ShieldCheck size={15} /> : <StatusIcon busy={busy || usage.isFetching} tone={notice?.tone} />}
                 <span>{notice?.text ?? (page === "usage" ? usage.error ? `本地用量读取失败：${messageFor(usage.error)}` : usage.data?.status ?? "正在读取本地用量数据" : statusText(page, contextDirty, quickModelDirty, context.data))}</span>
               </div>
               {page === "context" && <>
                 <button className="legacy-command-button" type="button" disabled={busy} onClick={() => { setContextDraft(defaultContext); setContextDirty(true); setNotice({ tone: "warning", text: "上下文已恢复为默认草稿，保存后生效" }); }}>恢复默认</button>
-                <button className="legacy-command-button primary" type="button" disabled={!canSaveContext || busy} onClick={() => saveContext.mutate(contextDraft)}>{context.data?.syncState === "unsynced" && !contextDirty ? "重试同步" : "保存到配置"}</button>
+                <button className="legacy-command-button primary" type="button" disabled={!canSaveContext || busy} onClick={() => saveContext.mutate(contextDraft)}>{canSaveContext && !contextDirty ? "重试同步" : "保存到配置"}</button>
               </>}
               {page === "usage" && <>
                 <button className="legacy-command-button" type="button" disabled={!usage.data?.hasData || busy} onClick={() => exportUsage.mutate()}>导出 CSV</button>
@@ -1171,7 +1177,8 @@ export default function App() {
 }
 
 function Tab({ label, active, onClick }: { label: string; active: boolean; onClick: () => void }) {
-  return <button className={`legacy-tab ${active ? "active" : ""}`} type="button" onClick={onClick}>{label}</button>;
+  const Icon = label === "概览" ? LayoutGrid : label === "上下文" ? Settings2 : ChartColumn;
+  return <button className={`legacy-tab ${active ? "active" : ""}`} type="button" aria-pressed={active} onClick={onClick}><Icon size={16} />{label}</button>;
 }
 
 function RouteBand({ profile, context, connection }: { profile: ProfileSummary; context?: ContextView; connection?: ConnectionCheck }) {
@@ -1209,34 +1216,40 @@ function RelayPage({ profile, context, modelCache, connection, deepValidation, m
   return <div className="legacy-scroll-page legacy-console-overview">
     <div className="legacy-overview-grid">
       <section className="legacy-overview-primary">
-        <header className="legacy-console-section-head">
-          <div><span>连接与模型</span><strong>确认信息后直接切换，原配置会自动备份。</strong></div>
-          <button className="legacy-command-button" type="button" title={modelDirty ? "请先保存或撤销默认模型修改" : undefined} disabled={locked || connection?.state === "checking" || modelDirty} onClick={onCheck}><Activity size={15} />{connection?.state === "checking" ? "正在检查" : "检查连接"}</button>
-        </header>
-        <div className="legacy-detail-list">
-          <div className="legacy-detail-row">
-            <span>接口地址</span>
-            <div className="legacy-detail-value"><strong className="legacy-mono">{profile.baseUrl || "未设置"}</strong><button className="legacy-inline-icon" type="button" title="复制接口地址" aria-label="复制接口地址" disabled={!profile.baseUrl} onClick={onCopyUrl}><Copy size={15} /></button></div>
+        <section className="switch-model-section" aria-labelledby="model-section-title">
+          <div className="switch-section-title">
+            <h2 id="model-section-title">默认模型</h2>
+            {connection && !modelDirty && <ConnectionResult connection={connection} />}
           </div>
-          <div className="legacy-detail-row">
-            <span>API Key</span>
-            <div className="legacy-detail-value"><strong>{profile.hasApiKey ? "已安全保存" : "尚未配置"}</strong><KeyRound size={15} /></div>
+          <div className="switch-model-actions">
+            <ModelInput id="quick-model-input" label="默认模型" models={modelCache?.models} value={modelDraft} disabled={locked} onValueChange={onModelDraft} />
+            {modelDirty ? <div className="switch-draft-actions">
+              <button className="legacy-inline-icon" type="button" title="撤销默认模型修改" aria-label="撤销默认模型修改" disabled={locked || modelSaving} onClick={onResetModel}><RotateCcw size={16} /></button>
+              <button className="legacy-command-button" type="button" disabled={locked || !modelChanged || modelSaving} onClick={() => onSaveModel(false)}>仅保存</button>
+              <button className="legacy-command-button primary" type="button" disabled={locked || !modelChanged || modelSaving} onClick={() => onSaveModel(true)}>保存并切换</button>
+            </div> : <button className="legacy-command-button" type="button" title="检查连接并获取模型列表" disabled={locked || connection?.state === "checking" || !profile.hasApiKey} onClick={onCheck}>
+              <RefreshCw size={15} className={connection?.state === "checking" ? "spin" : ""} />
+              {connection?.state === "checking" ? "获取中…" : modelCache?.models.length ? "刷新模型" : "获取模型"}
+            </button>}
           </div>
-          <div className="legacy-detail-row model">
-            <span>默认模型</span>
-            <div className="legacy-model-console">
-              <div><div className="legacy-model-input-row"><input id="quick-model-input" aria-label="默认模型" list={`models-${profile.id}`} value={modelDraft} disabled={locked} onChange={(event) => onModelDraft(event.target.value)} placeholder="输入模型 ID" /><button className="legacy-inline-icon" type="button" title="撤销默认模型修改" aria-label="撤销默认模型修改" disabled={locked || !modelDirty || modelSaving} onClick={onResetModel}><RotateCcw size={15} /></button></div><datalist id={`models-${profile.id}`}>{modelCache?.models.map((model) => <option value={model} key={model} />)}</datalist><small>{modelDirty ? "有未保存修改，可保存或撤销" : modelCache?.cacheLabel ?? "检查连接后可从模型目录选择"}</small></div>
-              {modelDirty && <button className="legacy-command-button" type="button" disabled={locked || !modelChanged || modelSaving} onClick={() => onSaveModel(false)}><Save size={15} />保存模型</button>}
+          <p className="switch-hint">{modelDirty ? (modelChanged ? "仅保存会保留当前 Codex 配置。" : "请选择或输入模型 ID。")
+            : !profile.hasApiKey ? "请先在编辑中填写 API Key。"
+            : !modelCache?.models.length ? "从中转站获取模型列表，或直接输入模型 ID。"
+            : profile.applyState === "applied" && context?.syncState === "unsynced" ? "点击“更新当前配置”将模型列表同步到 Codex。"
+            : modelCache.cacheLabel}</p>
+        </section>
+        <section className="switch-connection" aria-labelledby="connection-section-title">
+          <h2 id="connection-section-title">连接信息</h2>
+          <dl>
+            <div><dt><Link2 size={16} />接口地址</dt>
+              <dd><span className="legacy-mono" title={profile.baseUrl}>{profile.baseUrl || "未设置"}</span><button className="legacy-inline-icon" type="button" title="复制接口地址" aria-label="复制接口地址" disabled={!profile.baseUrl} onClick={onCopyUrl}><Copy size={15} /></button></dd>
             </div>
-          </div>
-        </div>
-        {connection && <ConnectionResult connection={connection} />}
+            <div><dt><KeyRound size={16} />API Key</dt><dd>{profile.hasApiKey ? <><span className="switch-secret" aria-hidden="true">••••••••</span>已保存</> : "尚未配置"}</dd></div>
+            <div><dt><Cpu size={16} />审查模型</dt><dd className={profile.reviewModel ? "legacy-mono" : ""}>{profile.reviewModel || "跟随默认模型"}</dd></div>
+          </dl>
+        </section>
         <details className="legacy-advanced-panel">
-          <summary>连接检查与高级信息 <span>可选</span></summary>
-          <div className="legacy-detail-row">
-            <span>审查模型</span>
-            <div className="legacy-detail-value"><strong className="legacy-mono">{profile.reviewModel || "跟随默认模型"}</strong></div>
-          </div>
+          <summary><Activity size={16} />连接诊断与高级信息<ChevronDown size={16} /></summary>
           <DeepValidationPanel profile={profile} check={deepValidation} modelDirty={modelDirty} locked={locked} onValidate={onDeepValidate} />
           <RouteBand profile={profile} context={context} connection={connection} />
           <section className="legacy-readiness-panel" aria-label="中转站配置检查">
@@ -1256,11 +1269,10 @@ function ReadinessItem({ label, detail, ready, warning }: { label: string; detai
   return <div className={`legacy-readiness-item ${tone}`}>{ready ? <CircleCheck size={16} /> : <CircleAlert size={16} />}<div><strong>{label}</strong><span>{detail}</span></div></div>;
 }
 
-function ConnectionResult({ connection }: { connection?: ConnectionCheck }) {
-  if (!connection) return <div className="legacy-connection-result idle"><span>连接尚未检查</span><small>检查会请求中转站的模型列表。</small></div>;
-  if (connection.state === "checking") return <div className="legacy-connection-result checking"><RefreshCw className="spin" size={15} /><div><span>正在连接中转站</span><small>读取模型目录并验证已保存凭据。</small></div></div>;
-  if (connection.state === "error") return <div className="legacy-connection-result error"><CircleAlert size={15} /><div><span>连接检查失败</span><small>{connection.message}</small></div></div>;
-  return <div className="legacy-connection-result success"><CircleCheck size={15} /><div><span>连接正常 · {connection.latencyMs} ms</span><small>{connection.models.models.length} 个模型 · {formatCheckTime(connection.checkedAt)}</small></div></div>;
+function ConnectionResult({ connection }: { connection: ConnectionCheck }) {
+  if (connection.state === "checking") return <span className="switch-result" role="status">正在读取模型列表…</span>;
+  if (connection.state === "error") return <span className="switch-result error" role="alert"><CircleAlert size={15} />{connection.message || "获取失败，可手动输入模型 ID"}</span>;
+  return <span className="switch-result success" role="status" title={`获取时间 ${formatCheckTime(connection.checkedAt)}`}><CircleCheck size={15} />已获取 {connection.models.models.length} 个模型 · {connection.latencyMs} ms</span>;
 }
 
 function DeepValidationPanel({ profile, check, modelDirty, locked, onValidate }: { profile: ProfileSummary; check?: DeepValidationCheck; modelDirty: boolean; locked: boolean; onValidate: () => void }) {
@@ -1288,7 +1300,7 @@ function DeepValidationPanel({ profile, check, modelDirty, locked, onValidate }:
 function ContextPage({ context, draft, dirty, loading, onChange }: { context?: ContextView; draft: ContextDraft; dirty: boolean; loading: boolean; onChange: (next: ContextDraft) => void }) {
   const budget = context?.budget;
   return <div className="legacy-scroll-page">
-    <Section label="窗口与输出" />
+    <Section label="窗口与压缩" />
     <label className="legacy-context-row"><span>上下文窗口</span><div><input aria-label="上下文窗口（K）" value={draft.windowK} disabled={loading} placeholder="128" inputMode="decimal" onChange={(event) => onChange({ ...draft, useDefaults: false, windowK: event.target.value })} /><b>K</b></div></label>
     <label className="legacy-context-row"><span>自动压缩阈值</span><div className="legacy-percent-control"><input aria-label="自动压缩阈值" type="range" min="50" max="95" value={draft.compactPercent} disabled={loading} onChange={(event) => onChange({ ...draft, useDefaults: false, compactPercent: Number(event.target.value) })} /><b>{draft.compactPercent}%</b></div></label>
     <div className="legacy-spacer" />
@@ -1309,7 +1321,10 @@ function UsagePage({ usage, loading, error, period, onPeriod }: { usage?: UsageV
   return <div className="legacy-scroll-page">
     <div className="legacy-period-tabs"><button className={period === "today" ? "active" : ""} type="button" onClick={() => onPeriod("today")}>今天</button><button className={period === "last_7_days" ? "active" : ""} type="button" onClick={() => onPeriod("last_7_days")}>近 7 天</button><button className={period === "last_30_days" ? "active" : ""} type="button" onClick={() => onPeriod("last_30_days")}>近 30 天</button></div>
     <div className="legacy-usage-metrics"><Metric label="输入" value={current.input} /><Metric label="缓存" value={current.cached} /><Metric label="输出" value={current.output} /><Metric label="调用" value={current.calls} /></div>
-    <Section label={`${label}用量趋势 · 蓝=输入 / 深灰=输出`} />
+    <div className="usage-heading">
+      <h2 className="legacy-section-label">{label}用量趋势</h2>
+      <span>输入</span><span>输出</span>
+    </div>
     {loading ? <div className="legacy-chart-empty">正在读取本地用量数据</div> : error ? <div className="legacy-chart-empty">本地用量读取失败：{messageFor(error)}</div> : usage?.trend.length ? <UsageChart trend={usage.trend} onHover={setHoveredIndex} /> : <div className="legacy-chart-empty">暂无本地用量数据</div>}
     {selected && <div className="legacy-usage-hover"><strong>{selected.label}</strong><span>输入 {selected.usage.input} · 缓存 {selected.usage.cached} · 输出 {selected.usage.output} · 调用 {selected.usage.calls}</span></div>}
     {period !== "today" && <><div className="legacy-spacer" /><Section label={`${label}总计`} /><div className="legacy-usage-metrics"><Metric label="输入" value={total.input} /><Metric label="缓存" value={total.cached} /><Metric label="输出" value={total.output} /><Metric label="调用" value={total.calls} /></div></>}
@@ -1385,30 +1400,44 @@ function QuickSwitcher({ open, profiles, selectedId, onOpenChange, onSelect, onC
 function ProfileEditor({ mode, profile, saving, windowCloseRequest, onDirtyChange, onClose, onWindowCloseResolved, onSubmit }: { mode?: "create" | "edit"; profile?: ProfileSummary; saving: boolean; windowCloseRequest: number; onDirtyChange: (dirty: boolean) => void; onClose: () => void; onWindowCloseResolved: () => void; onSubmit: (profileId: string | undefined, draft: ProfileDraft) => Promise<unknown> }) {
   const form = useForm<ProfileFormValues>({ resolver: zodResolver(profileSchema), defaultValues: emptyProfileForm });
   const [reviewEnabled, setReviewEnabled] = useState(false);
+  const [draftModels, setDraftModels] = useState<ModelListView>();
   const [closeIntent, setCloseIntent] = useState<"editor" | "window" | null>(null);
   const lastWindowCloseRequest = useRef(0);
   const cachedModels = useQuery({ queryKey: ["model-cache", profile?.id], queryFn: () => api.loadModelCache(profile!.id), enabled: Boolean(profile) });
-  const [models, setModels] = useState<string[]>([]);
-  const [cacheLabel, setCacheLabel] = useState("尚未获取模型列表");
+  const queryClient = useQueryClient();
+  const [baseUrl, apiKey, clearApiKey, model, reviewModel] = form.watch(["baseUrl", "apiKey", "clearApiKey", "model", "reviewModel"]);
+  const sameUrl = !!profile && baseUrl.trim() === profile.baseUrl;
+  const lookup = modelLookup({ baseUrl, apiKey, clearApiKey }, sameUrl && profile.hasApiKey);
+  const savedConnection = sameUrl && !apiKey?.trim() && !clearApiKey;
+  const needsNewKey = profile?.hasApiKey && !sameUrl && !apiKey?.trim() && !clearApiKey;
   const refreshModels = useMutation({
-    mutationFn: () => {
-      const values = form.getValues();
-      return api.refreshModels(profile!.id, { ...toProfileDraft(values), clearApiKey: false });
+    mutationFn: () => api.refreshModels(profile?.id, lookup!),
+    onSuccess: () => {
+      if (profile && savedConnection) {
+        void queryClient.invalidateQueries({ queryKey: ["model-cache", profile.id] });
+        void queryClient.invalidateQueries({ queryKey: ["context", profile.id] });
+      }
     },
-    onSuccess: (result) => { setModels(result.models); setCacheLabel(result.cacheLabel); },
   });
+  const modelList = refreshModels.data ?? draftModels ?? (savedConnection ? cachedModels.data : undefined);
+  const cacheLabel = refreshModels.error ? `${messageFor(refreshModels.error)}，${modelList?.models.length ? "保留上次获取的列表" : "可手动输入模型 ID"}`
+    : refreshModels.isPending ? "正在获取模型列表…"
+    : needsNewKey ? "地址已变更，请为新地址重新填写 API Key 或清除原密钥"
+    : !lookup ? "填写接口地址和 API Key 后可获取模型"
+    : modelList?.models.length ? modelList.cacheLabel : "点击“获取模型”，或手动输入模型 ID";
+
+  // Detach from outstanding requests too, so late responses cannot populate another draft.
+  useEffect(() => {
+    refreshModels.reset();
+    setDraftModels(undefined);
+  }, [mode, profile?.id, baseUrl, apiKey, clearApiKey, refreshModels.reset]);
 
   useEffect(() => {
     if (!mode) return;
     form.reset(profile ? { name: profile.name, baseUrl: profile.baseUrl, apiKey: "", clearApiKey: false, model: profile.model, reviewModel: profile.reviewModel ?? "" } : emptyProfileForm);
     setReviewEnabled(Boolean(profile?.reviewModel));
     setCloseIntent(null);
-    setModels([]);
-    setCacheLabel(profile ? "尚未获取模型列表" : "创建后可检查连接并获取模型列表");
   }, [form, mode, profile?.id]);
-  useEffect(() => {
-    if (profile && cachedModels.data) { setModels(cachedModels.data.models); setCacheLabel(cachedModels.data.cacheLabel); }
-  }, [cachedModels.data, profile]);
 
   const dirty = Boolean(mode) && (form.formState.isDirty || reviewEnabled !== Boolean(profile?.reviewModel));
   useEffect(() => {
@@ -1430,15 +1459,26 @@ function ProfileEditor({ mode, profile, saving, windowCloseRequest, onDirtyChang
     else onClose();
   };
   const submit = (after?: () => void) => {
+    if (refreshModels.isPending || saving) return;
     void form.handleSubmit(async (values) => {
       if (!mode) return;
-      try {
-        await onSubmit(profile?.id, { ...toProfileDraft(values), reviewModel: reviewEnabled ? values.reviewModel?.trim() || undefined : undefined });
-        after?.();
-      } catch {
-        // The mutation has already placed its user-facing error in the status bar.
+      if (needsNewKey) {
+        form.setError("apiKey", { message: "请重新填写 API Key 或勾选清除原密钥" }, { shouldFocus: true });
+        setCloseIntent(null);
+        return;
       }
-    })();
+      try {
+        await onSubmit(profile?.id, {
+          ...toProfileDraft(values),
+          reviewModel: reviewEnabled ? values.reviewModel?.trim() || undefined : undefined,
+          fetchedModels: savedConnection ? undefined : modelList?.models,
+        });
+        after?.();
+      } catch (error) {
+        form.setError("root", { message: messageFor(error) });
+        setCloseIntent(null);
+      }
+    }, () => setCloseIntent(null))();
   };
   const discard = () => {
     const intent = closeIntent;
@@ -1460,15 +1500,28 @@ function ProfileEditor({ mode, profile, saving, windowCloseRequest, onDirtyChang
     <form onSubmit={(event) => { event.preventDefault(); submit(); }}>
       <Field label="名称" error={form.formState.errors.name?.message}><input autoFocus {...form.register("name")} placeholder="我的中转站" /></Field>
       <Field label="接口地址" error={form.formState.errors.baseUrl?.message}><input {...form.register("baseUrl")} placeholder="https://relay.example.com/v1" /></Field>
-      <Field label="API Key" error={form.formState.errors.apiKey?.message}><input type="password" autoComplete="off" {...form.register("apiKey")} placeholder={profile?.hasApiKey ? "留空以保留已保存的凭据" : "输入中转站凭据"} />{profile?.hasApiKey ? <span className="legacy-clear-key"><input type="checkbox" {...form.register("clearApiKey")} />清除已保存的 API Key</span> : null}</Field>
-      <Field label="默认模型" error={form.formState.errors.model?.message}>
-        <div className="legacy-model-field"><input list="codex-switch-models" {...form.register("model")} placeholder="gpt-5.2-codex" /><button className="legacy-icon-button" type="button" title="刷新模型列表" aria-label="刷新模型列表" disabled={refreshModels.isPending || !profile} onClick={() => refreshModels.mutate()}><RefreshCw className={refreshModels.isPending ? "spin" : ""} size={16} /></button></div>
-        <datalist id="codex-switch-models">{models.map((model) => <option value={model} key={model} />)}</datalist>
-        <small className="legacy-cache-label">{refreshModels.error ? messageFor(refreshModels.error) : cacheLabel}</small>
+      <Field label="API Key" error={form.formState.errors.apiKey?.message}>
+        <input type="password" autoComplete="off" {...form.register("apiKey")} disabled={clearApiKey}
+          placeholder={clearApiKey ? "保存后将清除密钥" : sameUrl && profile.hasApiKey ? "留空以保留已保存的密钥" : "输入中转站的 API Key"} />
       </Field>
+      {profile?.hasApiKey && <label className="legacy-clear-key"><input type="checkbox" {...form.register("clearApiKey")} />清除已保存的 API Key</label>}
+      <div className="legacy-field">
+        <span>默认模型</span>
+        <div className="legacy-model-field">
+          <ModelInput id="editor-model" label="默认模型" value={model} models={modelList?.models}
+            openOnFetch={refreshModels.isSuccess ? refreshModels.submittedAt : 0}
+            onValueChange={(value) => form.setValue("model", value, { shouldDirty: true, shouldValidate: true })} />
+          <button className="legacy-command-button" type="button" disabled={!lookup || refreshModels.isPending || saving} onClick={() => refreshModels.mutate(undefined, { onSuccess: setDraftModels })}>
+            <RefreshCw className={refreshModels.isPending ? "spin" : ""} size={15} />{refreshModels.isPending ? "获取中" : "获取模型"}
+          </button>
+        </div>
+        <small className={`legacy-cache-label ${refreshModels.error ? "error" : ""}`} role="status">{cacheLabel}</small>
+        {form.formState.errors.model && <em>{form.formState.errors.model.message}</em>}
+      </div>
       <label className="legacy-review-toggle"><input type="checkbox" checked={reviewEnabled} onChange={(event) => setReviewEnabled(event.target.checked)} />单独设置审查模型</label>
-      {reviewEnabled && <Field label="审查模型" error={form.formState.errors.reviewModel?.message}><input {...form.register("reviewModel")} placeholder="跟随默认模型" /></Field>}
-      <footer><button className="legacy-command-button" type="button" onClick={() => requestClose("editor")}>取消</button><button className="legacy-command-button primary" type="submit" disabled={saving}><Save size={15} />{saving ? "正在保存" : mode === "create" ? "创建中转站" : "保存"}</button></footer>
+      {reviewEnabled && <div className="legacy-field"><span>审查模型</span><ModelInput id="editor-review-model" label="审查模型" value={reviewModel ?? ""} models={modelList?.models} onValueChange={(value) => form.setValue("reviewModel", value, { shouldDirty: true })} /></div>}
+      {form.formState.errors.root && <div className="legacy-field" role="alert"><em>{form.formState.errors.root.message}</em></div>}
+      <footer><button className="legacy-command-button" type="button" onClick={() => requestClose("editor")}>取消</button><button className="legacy-command-button primary" type="submit" disabled={saving || refreshModels.isPending}><Save size={15} />{saving ? "正在保存" : mode === "create" ? "创建中转站" : "保存"}</button></footer>
     </form>
   </Dialog.Content></Dialog.Portal></Dialog.Root>
   <Dialog.Root open={Boolean(closeIntent)} onOpenChange={(open) => !open && setCloseIntent(null)}><Dialog.Portal><Dialog.Overlay className="legacy-dialog-overlay" /><Dialog.Content className="legacy-confirm-dialog"><CircleAlert size={21} /><Dialog.Title>{closeIntent === "window" ? "关闭 Codex Switch" : "放弃未保存配置"}</Dialog.Title><Dialog.Description>当前中转站有未保存的配置修改。</Dialog.Description><footer><Dialog.Close asChild><button className="legacy-command-button" type="button">取消</button></Dialog.Close><button className="legacy-command-button" type="button" disabled={saving} onClick={discard}>{closeIntent === "window" ? "放弃并关闭" : "放弃"}</button><button className="legacy-command-button primary" type="button" disabled={saving} onClick={saveAndClose}>{saving ? "正在保存" : closeIntent === "window" ? "保存并关闭" : "保存"}</button></footer></Dialog.Content></Dialog.Portal></Dialog.Root></>;
@@ -1498,7 +1551,7 @@ function WindowCloseConfirmation({ open, saving, onCancel, onDiscard, onSave }: 
 }
 
 function confirmationClass(intent: ConfirmationIntent) { return intent === "danger" ? "legacy-command-button danger" : "legacy-command-button primary"; }
-function statusText(page: Page, contextDirty: boolean, quickModelDirty: boolean, context?: ContextView) { if (page === "context") return contextDirty ? "上下文配置 · 有未保存修改" : context?.status ?? "上下文配置 · 已保存"; if (page === "usage") return "暂无用量数据"; return quickModelDirty ? "默认模型有未保存修改" : "就绪"; }
+function statusText(page: Page, contextDirty: boolean, quickModelDirty: boolean, context?: ContextView) { if (page === "context") return contextDirty ? "上下文配置 · 有未保存修改" : context?.status ?? "上下文配置 · 已保存"; if (page === "usage") return "暂无用量数据"; return quickModelDirty ? "默认模型有未保存修改" : "切换前自动备份当前配置"; }
 function connectionFromAuditEntry(entry: RouteAuditEntry): ConnectionCheck | undefined {
   if (entry.state === "checking") return { state: "checking" };
   if (entry.state === "success" && entry.models) return { state: "success", models: entry.models, latencyMs: entry.latencyMs, checkedAt: entry.checkedAt };
@@ -1510,7 +1563,7 @@ function routeStatus(profile: ProfileSummary, context?: ContextView, connection?
   if (connection?.state === "error") return { tone: "error", label: "连接异常", detail: connection.message ?? "检查中转站配置" };
   if (!profile.baseUrl || !profile.hasApiKey || !profile.model) return { tone: "warning", label: "配置未就绪", detail: "补全地址、凭据和模型" };
   const applyState = describeApplyState(profile.applyState);
-  if (profile.applyState === "applied" && context?.syncState === "unsynced") return { tone: "warning", label: "上下文待同步", detail: "保存上下文配置后生效" };
+  if (profile.applyState === "applied" && context?.syncState === "unsynced") return { tone: "warning", label: "当前配置待更新", detail: context.status };
   if (profile.applyState === "applied" && connection?.state === "success") return { tone: "success", label: applyState.routeLabel, detail: `连接 ${connection.latencyMs} ms` };
   return { tone: applyState.tone, label: applyState.routeLabel, detail: applyState.routeDetail };
 }

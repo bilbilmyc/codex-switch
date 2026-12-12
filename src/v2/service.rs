@@ -51,6 +51,17 @@ pub struct ProfileDraft {
     pub clear_api_key: bool,
     pub model: String,
     pub review_model: Option<String>,
+    /// Results obtained before this connection had a saved profile.
+    pub fetched_models: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelLookup {
+    pub base_url: String,
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub clear_api_key: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -291,6 +302,7 @@ pub struct ContextView {
     pub summary: String,
     pub is_active: bool,
     pub sync_state: String,
+    pub catalog_pending: bool,
     pub status: String,
     pub budget: ContextBudgetView,
 }
@@ -457,6 +469,8 @@ pub struct AppService {
     legacy_paths: AppPaths,
     /// Serializes IPC operations that read-modify-write the shared V1/V2 state.
     operations: Mutex<()>,
+    /// Keep cache writes in request order without holding `operations` during HTTP.
+    model_refresh: Mutex<()>,
     pending: Mutex<HashMap<Uuid, PendingConfirmation>>,
 }
 
@@ -474,6 +488,7 @@ impl AppService {
             paths,
             legacy_paths,
             operations: Mutex::new(()),
+            model_refresh: Mutex::new(()),
             pending: Mutex::new(HashMap::new()),
         }
     }
@@ -645,10 +660,11 @@ impl AppService {
         Ok(self.profile_summary(&profile, &document))
     }
 
-    pub fn create_profile(&self, draft: ProfileDraft) -> Result<ProfileSummary, ServiceError> {
+    pub fn create_profile(&self, mut draft: ProfileDraft) -> Result<ProfileSummary, ServiceError> {
         let _operation = self.operation_guard()?;
         self.migrate_legacy_profiles_if_needed()?;
         let mut document = self.store().load().map_err(ServiceError::profiles)?;
+        let fetched = draft.fetched_models.take();
         let profile = profile_from_draft(ProfileId::new(), None, draft)?;
         document
             .insert(profile.clone())
@@ -656,13 +672,25 @@ impl AppService {
         self.store()
             .save(&document)
             .map_err(ServiceError::profiles)?;
+        self.save_draft_models(&profile, fetched);
         Ok(self.profile_summary(&profile, &document))
+    }
+
+    fn save_draft_models(&self, profile: &Profile, fetched: Option<Vec<String>>) {
+        // A failed cache write must not turn a committed profile save into a failed create.
+        if profile.api_key.is_some()
+            && let Some(ids) = fetched
+            && let Ok(ids) = models::normalize_model_ids(ids)
+        {
+            let cache = models::ModelCache::new(profile.id, ids);
+            let _ = models::save_cache(&self.paths.model_cache_dir, &cache);
+        }
     }
 
     pub fn update_profile(
         &self,
         profile_id: String,
-        draft: ProfileDraft,
+        mut draft: ProfileDraft,
     ) -> Result<ProfileSummary, ServiceError> {
         let _operation = self.operation_guard()?;
         self.migrate_legacy_profiles_if_needed()?;
@@ -672,6 +700,7 @@ impl AppService {
             .get(profile_id)
             .cloned()
             .ok_or_else(|| ServiceError::not_found(profile_id))?;
+        let fetched = draft.fetched_models.take();
         let profile = profile_from_draft(profile_id, Some(&existing), draft)?;
         let invalidate_model_cache = !same_model_catalog(&existing, &profile);
         *document
@@ -683,6 +712,7 @@ impl AppService {
             .map_err(ServiceError::profiles)?;
         if invalidate_model_cache {
             let _ = models::remove_cache(&self.paths.model_cache_dir, profile_id);
+            self.save_draft_models(&profile, fetched);
         }
         Ok(self.profile_summary(&profile, &document))
     }
@@ -788,54 +818,68 @@ impl AppService {
         match models::load_cache(&self.paths.model_cache_dir, profile_id) {
             Ok(Some(cache)) => Ok(ModelListView {
                 models: models_with_current(&cache.models, &profile.model),
-                cache_label: format!("已缓存 {} 个模型，点击刷新可重新获取", cache.models.len()),
+                cache_label: format!(
+                    "已缓存 {} 个模型，可从列表选择或手动输入",
+                    cache.models.len()
+                ),
             }),
             Ok(None) => Ok(ModelListView {
-                models: vec![profile.model.clone()],
+                models: Vec::new(),
                 cache_label: "尚未获取模型列表".to_owned(),
             }),
             Err(_) => Ok(ModelListView {
-                models: vec![profile.model.clone()],
-                cache_label: "模型缓存不可用，可点击刷新重建".to_owned(),
+                models: Vec::new(),
+                cache_label: "模型缓存不可用，请重新获取".to_owned(),
             }),
         }
     }
 
     pub fn refresh_models(
         &self,
-        profile_id: String,
-        draft: ProfileDraft,
+        profile_id: Option<String>,
+        draft: ModelLookup,
     ) -> Result<ModelListView, ServiceError> {
-        let _operation = self.operation_guard()?;
-        self.migrate_legacy_profiles_if_needed()?;
-        let profile_id = parse_profile_id(&profile_id)?;
-        let document = self.store().load().map_err(ServiceError::profiles)?;
-        let existing = document
-            .get(profile_id)
-            .ok_or_else(|| ServiceError::not_found(profile_id))?;
-        let fetched_from = profile_from_draft(profile_id, Some(existing), draft)?;
-        let cache = models::fetch_models(&fetched_from).map_err(ServiceError::models)?;
-        let current = self.store().load().map_err(ServiceError::profiles)?;
-        let cache_owned = current
-            .get(profile_id)
-            .is_some_and(|saved| same_model_catalog(saved, &fetched_from));
-        if cache_owned {
-            models::save_cache(&self.paths.model_cache_dir, &cache)
-                .map_err(ServiceError::models)?;
+        let profile_id = profile_id.as_deref().map(parse_profile_id).transpose()?;
+        let _refresh = profile_id
+            .map(|_| self.model_refresh.lock())
+            .transpose()
+            .map_err(|_| ServiceError::internal())?;
+        let existing = if let Some(id) = profile_id {
+            let _operation = self.operation_guard()?;
+            self.migrate_legacy_profiles_if_needed()?;
+            let document = self.store().load().map_err(ServiceError::profiles)?;
+            Some(
+                document
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| ServiceError::not_found(id))?,
+            )
+        } else {
+            None
+        };
+        let base_url = draft.base_url.trim();
+        let saved = existing
+            .as_ref()
+            .filter(|profile| profile.base_url == base_url);
+        let key = resolve_api_key(draft.api_key, draft.clear_api_key, saved)?
+            .ok_or_else(|| ServiceError::models(models::ModelError::MissingApiKey))?;
+        let ids = models::fetch_model_ids(base_url, &key).map_err(ServiceError::models)?;
+        // The profile may have changed during the HTTP request. Never write draft
+        // results into a saved connection with a different URL or key.
+        if let Some(id) = profile_id {
+            let _operation = self.operation_guard()?;
+            let current = self.store().load().map_err(ServiceError::profiles)?;
+            if current.get(id).is_some_and(|saved| {
+                saved.base_url == base_url && saved.api_key.as_ref() == Some(&key)
+            }) {
+                let cache = models::ModelCache::new(id, ids.clone());
+                models::save_cache(&self.paths.model_cache_dir, &cache)
+                    .map_err(ServiceError::models)?;
+            }
         }
         Ok(ModelListView {
-            models: models_with_current(&cache.models, &fetched_from.model),
-            cache_label: if cache_owned {
-                format!(
-                    "已获取 {} 个模型 ID；应用时注册目录，调用能力需深度验证",
-                    cache.models.len()
-                )
-            } else {
-                format!(
-                    "已获取 {} 个模型 ID；保存后可缓存，调用能力尚未验证",
-                    cache.models.len()
-                )
-            },
+            cache_label: format!("已获取 {} 个模型，切换时同步到 Codex", ids.len()),
+            models: ids,
         })
     }
 
@@ -1747,7 +1791,8 @@ impl AppService {
         let mut view = ContextView::from_profile(profile, is_active, live, budget);
         if is_active && !catalog_matches_context(&self.paths, profile) {
             view.sync_state = "unsynced".to_owned();
-            view.status = "模型目录与当前设定不一致".to_owned();
+            view.catalog_pending = true;
+            view.status = "模型目录待同步，请更新当前配置".to_owned();
         }
         view
     }
@@ -1935,11 +1980,17 @@ impl AppService {
             .map_err(ServiceError::config)?;
 
         let mut document = self.store().load().map_err(ServiceError::profiles)?;
-        document.remove(profile.id);
+        let invalidate_model_cache = document
+            .remove(profile.id)
+            .is_some_and(|previous| !same_model_catalog(&previous, &profile));
         profile.name = unique_name(&document, &profile.name);
         document
             .insert(profile.clone())
             .map_err(ServiceError::profiles)?;
+        if invalidate_model_cache {
+            models::remove_cache(&self.paths.model_cache_dir, profile.id)
+                .map_err(ServiceError::models)?;
+        }
         self.store()
             .save(&document)
             .map_err(ServiceError::profiles)?;
@@ -2141,6 +2192,7 @@ impl ContextView {
             compact_percent,
             summary: context_summary(context),
             is_active,
+            catalog_pending: false,
             sync_state: if !is_active {
                 "saved_for_switch".to_owned()
             } else if live_context.is_some_and(|live| ProfileContext::from(live) == context) {
@@ -2240,19 +2292,34 @@ impl UsageValue {
     }
 }
 
+fn resolve_api_key(
+    api_key: Option<String>,
+    clear: bool,
+    existing: Option<&Profile>,
+) -> Result<Option<ApiKey>, ServiceError> {
+    if clear {
+        Ok(None)
+    } else if let Some(value) = api_key.filter(|value| !value.is_empty()) {
+        ApiKey::new(value).map(Some).map_err(ServiceError::domain)
+    } else {
+        Ok(existing.and_then(|profile| profile.api_key.clone()))
+    }
+}
+
 fn profile_from_draft(
     profile_id: ProfileId,
     existing: Option<&Profile>,
     draft: ProfileDraft,
 ) -> Result<Profile, ServiceError> {
-    let api_key = if draft.clear_api_key {
-        None
-    } else {
-        match draft.api_key.filter(|value| !value.is_empty()) {
-            Some(value) => Some(ApiKey::new(value).map_err(ServiceError::domain)?),
-            None => existing.and_then(|profile| profile.api_key.clone()),
-        }
-    };
+    if !draft.clear_api_key
+        && draft.api_key.as_deref().is_none_or(str::is_empty)
+        && existing.is_some_and(|p| p.api_key.is_some() && p.base_url != draft.base_url.trim())
+    {
+        return Err(ServiceError::domain(
+            "接口地址已更改，请重新填写 API Key 或清除原密钥",
+        ));
+    }
+    let api_key = resolve_api_key(draft.api_key, draft.clear_api_key, existing)?;
     let review_model = draft
         .review_model
         .and_then(|value| (!value.trim().is_empty()).then_some(value.trim().to_owned()));
@@ -2647,16 +2714,13 @@ fn catalog_matches_context(paths: &AppPaths, profile: &Profile) -> bool {
         let path = document.get("model_catalog_json")?.as_str()?;
         let bytes = fs::read(paths.codex_dir.join(path)).ok()?;
         let catalog: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-        let model = catalog["models"]
-            .as_array()?
-            .iter()
-            .find(|entry| entry["slug"].as_str() == Some(profile.model.as_str()))?;
-        Some(
-            model["context_window"].as_u64() == Some(expected)
-                && model["max_context_window"].as_u64() == Some(expected)
-                && model["effective_context_window_percent"].as_u64() == Some(100)
-                && crate::model_catalog::has_selectable_capabilities(model),
-        )
+        let ids = models::cached_model_ids(&paths.model_cache_dir, profile.id);
+        Some(crate::model_catalog::matches_relay_catalog(
+            &catalog,
+            &profile.model,
+            &ids,
+            expected,
+        ))
     };
     matches().unwrap_or(false)
 }
@@ -2950,6 +3014,7 @@ mod tests {
             clear_api_key: false,
             model: "gpt-5.2-codex".to_owned(),
             review_model: None,
+            fetched_models: None,
         }
     }
 
@@ -3089,6 +3154,37 @@ mod tests {
 
         assert_eq!(updated.name, "Relay B");
         assert!(updated.has_api_key);
+    }
+
+    #[test]
+    fn a_new_relay_url_cannot_inherit_a_saved_key() {
+        let (_home, service) = service();
+        let created = service.create_profile(draft("Relay A")).unwrap();
+        let mut update = draft("Relay A");
+        update.api_key = None;
+        update.base_url = "http://127.0.0.1:1/v1".into();
+        let lookup = ModelLookup {
+            base_url: update.base_url.clone(),
+            api_key: None,
+            clear_api_key: false,
+        };
+        assert!(
+            service
+                .refresh_models(Some(created.id.clone()), lookup)
+                .is_err()
+        );
+        assert!(
+            service
+                .update_profile(created.id.clone(), update.clone())
+                .is_err()
+        );
+        update.clear_api_key = true;
+        assert!(
+            !service
+                .update_profile(created.id, update)
+                .unwrap()
+                .has_api_key
+        );
     }
 
     #[test]
@@ -3759,6 +3855,226 @@ requires_openai_auth = true
     }
 
     #[test]
+    fn model_discovery_needs_only_a_connection_and_caches_on_save() {
+        let (_home, service) = service();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}/v1", server.server_addr().to_ip().unwrap());
+        let handle = std::thread::spawn(move || {
+            for (key, ids) in [
+                (
+                    "Bearer sk-v2-test",
+                    r#"{"data":[{"id":"second"},{"id":"first"}]}"#,
+                ),
+                (
+                    "Bearer sk-v2-test",
+                    r#"{"data":[{"id":"second"},{"id":"third"}]}"#,
+                ),
+                ("Bearer sk-new", r#"{"data":[{"id":"other"}]}"#),
+            ] {
+                let request = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(request.url(), "/v1/models");
+                assert!(
+                    request
+                        .headers()
+                        .iter()
+                        .any(|h| h.field.equiv("Authorization") && h.value.as_str() == key)
+                );
+                request
+                    .respond(tiny_http::Response::from_string(ids))
+                    .unwrap();
+            }
+        });
+        let lookup = |key: Option<&str>| ModelLookup {
+            base_url: base_url.clone(),
+            api_key: key.map(str::to_owned),
+            clear_api_key: false,
+        };
+        let result = service
+            .refresh_models(None, lookup(Some("sk-v2-test")))
+            .unwrap();
+        assert_eq!(result.models, ["first", "second"]);
+        assert!(!service.paths.profiles.exists());
+        assert!(!service.paths.model_cache_dir.exists());
+        let mut form = draft("Relay");
+        form.base_url = base_url.clone();
+        form.model = "second".into();
+        form.fetched_models = Some(result.models);
+        let created = service.create_profile(form.clone()).unwrap();
+        let cached = || {
+            models::cached_model_ids(&service.paths.model_cache_dir, created.id.parse().unwrap())
+        };
+        assert_eq!(cached(), ["first", "second"]);
+        assert!(!service.paths.codex_config.exists());
+        let id = Some(created.id.clone());
+        let mut cleared = lookup(None);
+        cleared.clear_api_key = true;
+        assert!(service.refresh_models(id.clone(), cleared).is_err());
+        service.refresh_models(id.clone(), lookup(None)).unwrap();
+        assert_eq!(cached(), ["second", "third"]);
+        let result = service.refresh_models(id, lookup(Some("sk-new"))).unwrap();
+        assert_eq!(cached(), ["second", "third"]);
+        form.api_key = Some("sk-new".into());
+        form.fetched_models = Some(result.models);
+        service.update_profile(created.id.clone(), form).unwrap();
+        assert_eq!(cached(), ["other"]);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn relay_model_cache_is_selectable_after_apply_and_context_changes() {
+        let (_home, service) = service();
+        let created = service.create_profile(draft("Relay A")).unwrap();
+        let profile_id = created.id.parse().unwrap();
+        let activation = service
+            .store()
+            .load()
+            .unwrap()
+            .get(profile_id)
+            .unwrap()
+            .activation()
+            .unwrap();
+        let manager = TransactionManager::new(service.paths.clone());
+        manager.apply(&activation, ConflictPolicy::Reject).unwrap();
+        assert!(service.check_applied(created.id.clone()).unwrap());
+        let ids = vec![
+            "second".to_owned(),
+            "third".to_owned(),
+            activation.model.clone(),
+        ];
+        models::save_cache(
+            &service.paths.model_cache_dir,
+            &models::ModelCache::new(profile_id, ids),
+        )
+        .unwrap();
+        let pending = service.load_context(created.id.clone()).unwrap();
+        assert_eq!(pending.sync_state, "unsynced");
+        assert!(pending.catalog_pending);
+        assert!(!service.check_applied(created.id.clone()).unwrap());
+        manager.apply(&activation, ConflictPolicy::Reject).unwrap();
+        let catalog = || -> serde_json::Value {
+            serde_json::from_slice(&fs::read(&service.paths.managed_model_catalog).unwrap())
+                .unwrap()
+        };
+        let applied = catalog();
+        let entries = applied["models"].as_array().unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0]["slug"], activation.model);
+        assert_eq!(entries[1]["slug"], "second");
+        assert_eq!(entries[2]["slug"], "third");
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry["visibility"] == "list" && entry["supported_in_api"] == true)
+        );
+        assert!(service.check_applied(created.id).unwrap());
+        manager
+            .update_context(codex_config::ContextSettings {
+                model_context_window: Some(256_000),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            catalog()["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|entry| entry["context_window"] == 256_000)
+        );
+    }
+
+    #[test]
+    fn model_cache_on_import_tracks_the_connection_not_just_the_uuid() {
+        let (_home, service) = service();
+        let mut original = draft("Relay");
+        original.fetched_models = Some(vec!["original".into()]);
+        let created = service.create_profile(original).unwrap();
+        let id = created.id.parse().unwrap();
+        let saved = service.store().load().unwrap();
+        let activation = saved.get(id).unwrap().activation().unwrap();
+        TransactionManager::new(service.paths.clone())
+            .apply(&activation, ConflictPolicy::Reject)
+            .unwrap();
+        let cached = || models::cached_model_ids(&service.paths.model_cache_dir, id);
+        service.import_current().unwrap();
+        assert_eq!(cached(), ["original"]);
+
+        for change_url in [true, false] {
+            let mut edited = draft("Relay");
+            if change_url {
+                edited.base_url = "https://other.example/v1".into();
+            } else {
+                edited.api_key = Some("sk-other".into());
+            }
+            edited.fetched_models = Some(vec!["other".into()]);
+            service.update_profile(created.id.clone(), edited).unwrap();
+            assert_eq!(cached(), ["other"]);
+            assert_eq!(service.import_current().unwrap().id, created.id);
+            assert!(
+                models::load_cache(&service.paths.model_cache_dir, id)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn model_cache_refreshes_cannot_finish_out_of_order() {
+        let (_home, service) = service();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let mut form = draft("Relay");
+        form.base_url = format!("http://{}/v1", server.server_addr().to_ip().unwrap());
+        let profile = service.create_profile(form).unwrap();
+        let refresh = || {
+            let lookup = ModelLookup {
+                base_url: profile.base_url.clone(),
+                api_key: None,
+                clear_api_key: false,
+            };
+            service
+                .refresh_models(Some(profile.id.clone()), lookup)
+                .unwrap()
+        };
+        let receive = || {
+            server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap()
+        };
+        std::thread::scope(|scope| {
+            let first = scope.spawn(refresh);
+            let pending = receive();
+            assert!(service.operations.try_lock().is_ok());
+            let second = scope.spawn(refresh);
+            assert!(
+                server
+                    .recv_timeout(Duration::from_millis(200))
+                    .unwrap()
+                    .is_none()
+            );
+            pending
+                .respond(tiny_http::Response::from_string(
+                    r#"{"data":[{"id":"old"}]}"#,
+                ))
+                .unwrap();
+            receive()
+                .respond(tiny_http::Response::from_string(
+                    r#"{"data":[{"id":"new"}]}"#,
+                ))
+                .unwrap();
+            assert_eq!(first.join().unwrap().models, ["old"]);
+            assert_eq!(second.join().unwrap().models, ["new"]);
+        });
+        let id = profile.id.parse().unwrap();
+        assert_eq!(
+            models::cached_model_ids(&service.paths.model_cache_dir, id),
+            ["new"]
+        );
+    }
+
+    #[test]
     fn changing_a_saved_connection_invalidates_its_model_cache() {
         let (_home, service) = service();
         let created = service.create_profile(draft("Relay A")).unwrap();
@@ -3907,6 +4223,7 @@ requires_openai_auth = true
             clear_api_key: false,
             model: "secret-audit-model".to_owned(),
             review_model: None,
+            fetched_models: None,
         };
         service
             .update_profile(created.id.clone(), renamed.clone())

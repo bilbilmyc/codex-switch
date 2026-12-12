@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use codex_switch::v2::{
     AppService, ApplyResponse, BackupCenterView, BackupPreviewView, Bootstrap, ContextDraft,
-    ContextView, DeepValidationView, ModelListView, ProfileDraft, ProfileSummary,
+    ContextView, DeepValidationView, ModelListView, ModelLookup, ProfileDraft, ProfileSummary,
     RouteAuditHistoryView, RouteAuditResultDraft, UsageView,
 };
 use tauri::State;
@@ -125,8 +125,8 @@ pub async fn load_model_cache(
 
 #[tauri::command(rename_all = "camelCase")]
 pub async fn refresh_models(
-    profile_id: String,
-    draft: ProfileDraft,
+    profile_id: Option<String>,
+    draft: ModelLookup,
     state: State<'_, AppState>,
 ) -> Result<ModelListView, String> {
     let service = state.service.clone();

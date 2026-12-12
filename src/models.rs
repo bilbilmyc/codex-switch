@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
-use crate::domain::{Profile, ProfileId};
+use crate::domain::{ApiKey, Profile, ProfileId};
 use crate::durable_fs::{self, DurableFsError};
 use crate::openai_http::{self, ResponseReadError};
 
@@ -20,6 +20,17 @@ pub struct ModelCache {
     pub profile_id: ProfileId,
     pub fetched_at_ms: u64,
     pub models: Vec<String>,
+}
+
+impl ModelCache {
+    pub fn new(profile_id: ProfileId, models: Vec<String>) -> Self {
+        Self {
+            schema_version: 1,
+            profile_id,
+            fetched_at_ms: unix_time_ms(),
+            models,
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -53,9 +64,14 @@ struct ModelRecord {
 }
 
 pub fn fetch_models(profile: &Profile) -> Result<ModelCache, ModelError> {
-    let endpoint = models_endpoint(&profile.base_url)?;
-    let client = openai_http::client(Duration::from_secs(15))?;
     let api_key = profile.api_key.as_ref().ok_or(ModelError::MissingApiKey)?;
+    let models = fetch_model_ids(&profile.base_url, api_key)?;
+    Ok(ModelCache::new(profile.id, models))
+}
+
+pub fn fetch_model_ids(base_url: &str, api_key: &ApiKey) -> Result<Vec<String>, ModelError> {
+    let endpoint = models_endpoint(base_url)?;
+    let client = openai_http::client(Duration::from_secs(15))?;
     let response = client
         .get(endpoint)
         .bearer_auth(api_key.expose_secret())
@@ -74,13 +90,7 @@ pub fn fetch_models(profile: &Profile) -> Result<ModelCache, ModelError> {
             }
         })?;
 
-    let models = parse_model_response(&bytes)?;
-    Ok(ModelCache {
-        schema_version: 1,
-        profile_id: profile.id,
-        fetched_at_ms: unix_time_ms(),
-        models,
-    })
+    parse_model_response(&bytes)
 }
 
 pub fn load_cache(
@@ -91,11 +101,21 @@ pub fn load_cache(
     let Some(bytes) = durable_fs::read_optional(&path)? else {
         return Ok(None);
     };
-    let cache: ModelCache = serde_json::from_slice(&bytes)?;
+    let mut cache: ModelCache = serde_json::from_slice(&bytes)?;
     if cache.schema_version != 1 || cache.profile_id != profile_id {
         return Err(ModelError::InvalidResponse);
     }
+    cache.models = normalize_model_ids(cache.models)?;
     Ok(Some(cache))
+}
+
+/// An unavailable model list must not prevent applying a manually entered ID.
+pub fn cached_model_ids(cache_dir: &Path, profile_id: ProfileId) -> Vec<String> {
+    load_cache(cache_dir, profile_id)
+        .ok()
+        .flatten()
+        .map(|cache| cache.models)
+        .unwrap_or_default()
 }
 
 pub fn save_cache(cache_dir: &Path, cache: &ModelCache) -> Result<(), ModelError> {
@@ -121,15 +141,20 @@ pub fn models_endpoint(base_url: &str) -> Result<Url, ModelError> {
 fn parse_model_response(bytes: &[u8]) -> Result<Vec<String>, ModelError> {
     let response: ModelsResponse =
         serde_json::from_slice(bytes).map_err(|_| ModelError::InvalidResponse)?;
-    if response.data.len() > MAX_MODELS {
+    normalize_model_ids(response.data.into_iter().map(|record| record.id).collect())
+}
+
+pub fn normalize_model_ids(ids: Vec<String>) -> Result<Vec<String>, ModelError> {
+    if ids.len() > MAX_MODELS {
         return Err(ModelError::InvalidResponse);
     }
 
-    let models: BTreeSet<String> = response
-        .data
+    let models: BTreeSet<String> = ids
         .into_iter()
-        .map(|record| record.id.trim().to_owned())
-        .filter(|id| !id.is_empty() && id.len() <= MAX_MODEL_ID_BYTES)
+        .map(|id| id.trim().to_owned())
+        .filter(|id| {
+            !id.is_empty() && id.len() <= MAX_MODEL_ID_BYTES && !id.chars().any(char::is_control)
+        })
         .collect();
     if models.is_empty() {
         return Err(ModelError::InvalidResponse);

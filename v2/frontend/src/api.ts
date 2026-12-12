@@ -8,6 +8,7 @@ import type {
   ContextView,
   DeepValidationResult,
   ModelListView,
+  ModelLookup,
   ProfileDraft,
   ProfileSummary,
   RouteAuditHistoryView,
@@ -33,6 +34,8 @@ let previewProfiles: ProfileSummary[] = [
 let previewLiveProfile = { ...previewProfiles[0] };
 let previewOfficialLoginActive = false;
 const previewContexts = new Map<string, ContextView>();
+const previewModels = new Map<string, string[]>();
+let previewAppliedModels: string[] = [];
 
 const previewBackups: BackupCenterView["backups"] = [
   {
@@ -178,6 +181,7 @@ export const api = {
   async createProfile(draft: ProfileDraft): Promise<ProfileSummary> {
     if (isTauri) return invoke<ProfileSummary>("create_profile", { draft });
     const profile = toSummary(`preview-${crypto.randomUUID()}`, draft);
+    if (draft.fetchedModels) previewModels.set(profile.id, draft.fetchedModels);
     previewProfiles = [...previewProfiles, profile];
     return profile;
   },
@@ -200,6 +204,8 @@ export const api = {
       hasApiKey: draft.clearApiKey ? false : Boolean(draft.apiKey) || Boolean(previous?.hasApiKey),
     };
     profile.applyState = previewApplyState(profile, Boolean(draft.apiKey?.trim()));
+    if (draft.fetchedModels) previewModels.set(profileId, draft.fetchedModels);
+    else if (previous?.baseUrl !== draft.baseUrl || draft.apiKey || draft.clearApiKey) previewModels.delete(profileId);
     previewProfiles = previewProfiles.map((item) => (item.id === profileId ? profile : item));
     return profile;
   },
@@ -219,6 +225,7 @@ export const api = {
   async deleteProfile(profileId: string): Promise<void> {
     if (isTauri) return invoke<void>("delete_profile", { profileId });
     previewProfiles = previewProfiles.filter((profile) => profile.id !== profileId);
+    previewModels.delete(profileId);
   },
   async importProfiles(): Promise<Bootstrap> {
     if (isTauri) return invoke<Bootstrap>("import_profiles");
@@ -233,13 +240,16 @@ export const api = {
   },
   async loadModelCache(profileId: string): Promise<ModelListView> {
     if (isTauri) return invoke<ModelListView>("load_model_cache", { profileId });
-    const profile = previewProfiles.find((item) => item.id === profileId);
-    return { models: profile ? [profile.model] : [], cacheLabel: "尚未获取模型列表" };
+    const models = previewModels.get(profileId);
+    if (models) return { models, cacheLabel: `已缓存 ${models.length} 个模型` };
+    return { models: [], cacheLabel: "尚未获取模型列表" };
   },
-  async refreshModels(profileId: string, draft: ProfileDraft): Promise<ModelListView> {
-    if (isTauri) return invoke<ModelListView>("refresh_models", { profileId, draft });
-    const models = [...new Set([draft.model, "glm-5.3", "deepseek-v4-flash", "qwen3.8-max"].filter(Boolean))];
-    return { models, cacheLabel: `刚刚获取了 ${models.length} 个模型` };
+  async refreshModels(profileId: string | undefined, draft: ModelLookup): Promise<ModelListView> {
+    if (isTauri) return invoke<ModelListView>("refresh_models", { profileId: profileId ?? null, draft });
+    const models = ["glm-5.3", "deepseek-v4-flash", "qwen3.8-max"];
+    const saved = previewProfiles.find((profile) => profile.id === profileId);
+    if (saved?.baseUrl === draft.baseUrl && !draft.apiKey && !draft.clearApiKey) previewModels.set(saved.id, models);
+    return { models, cacheLabel: `已获取 ${models.length} 个模型，切换时同步到 Codex` };
   },
   async deepValidateProfile(profileId: string): Promise<DeepValidationResult> {
     if (isTauri) return invoke<DeepValidationResult>("deep_validate_profile", { profileId });
@@ -286,10 +296,11 @@ export const api = {
   async loadContext(profileId: string): Promise<ContextView> {
     if (isTauri) return invoke<ContextView>("load_context", { profileId });
     const isActive = previewProfiles.some((profile) => profile.id === profileId && profile.isActive);
-    const syncState = isActive ? "synced" : "saved_for_switch";
-    const status = isActive ? "上下文配置 · 已同步到 Codex" : "上下文配置 · 应用中转站时生效";
+    const modelsChanged = isActive && (previewModels.get(profileId) ?? []).some((id) => !previewAppliedModels.includes(id));
+    const syncState = modelsChanged ? "unsynced" : isActive ? "synced" : "saved_for_switch";
+    const status = modelsChanged ? "模型目录与当前设定不一致" : isActive ? "上下文配置 · 已同步到 Codex" : "上下文配置 · 应用中转站时生效";
     const saved = previewContexts.get(profileId);
-    if (saved) return { ...saved, isActive, syncState, status };
+    if (saved) return { ...saved, isActive, syncState, status, catalogPending: modelsChanged };
     return {
       useDefaults: false,
       windowK: "128",
@@ -297,6 +308,7 @@ export const api = {
       summary: "128K 窗口 · 输出不限 · 压缩 80%",
       isActive,
       syncState,
+      catalogPending: modelsChanged,
       status,
       budget: {
         recentSession: "暂无记录",
@@ -350,6 +362,7 @@ export const api = {
     if (isTauri) return invoke<ApplyResponse>("prepare_apply", { profileId });
     previewOfficialLoginActive = false;
     const target = previewProfiles.find((profile) => profile.id === profileId);
+    previewAppliedModels = previewModels.get(profileId) ?? [];
     if (target) previewLiveProfile = { ...target, isActive: true, applyState: "applied" };
     previewProfiles = previewProfiles.map((profile) => ({
       ...profile,

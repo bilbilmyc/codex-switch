@@ -1,8 +1,11 @@
+use std::collections::{HashMap, HashSet};
+
 use serde_json::{Map, Value, json};
 
 pub const MANAGED_CATALOG_RELATIVE_PATH: &str = "model-catalogs/codex-switch-models.json";
 
 pub const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
+const RELAY_SLUGS: &str = "codex_switch_relay_models";
 
 const REASONING_LEVELS: [(&str, &str); 8] = [
     ("none", "No reasoning"),
@@ -60,65 +63,109 @@ pub fn merge_model_catalog_with_window(
     model: &str,
     context_window: u64,
 ) -> Result<Option<CatalogUpdate>, String> {
+    merge_relay_catalog(existing, cached, model, &[], context_window)
+}
+
+pub fn merge_relay_catalog(
+    existing: Option<&[u8]>,
+    cached: Option<&[u8]>,
+    model: &str,
+    relay_models: &[String],
+    context_window: u64,
+) -> Result<Option<CatalogUpdate>, String> {
     let cached_root = cached.and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
+    let cached_entries = cached_root
+        .as_ref()
+        .and_then(|root| root["models"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let slug = entry["slug"].as_str()?;
+            usable_entry(entry, slug).then_some((slug, entry))
+        });
     let mut root = match existing {
         Some(bytes) => serde_json::from_slice::<Value>(bytes)
             .map_err(|error| format!("managed model catalog is invalid JSON: {error}"))?,
-        None => json!({ "models": cached_root.as_ref()
-            .and_then(|root| root.get("models"))
-            .and_then(Value::as_array)
-            .map(|models| models.iter().filter(|candidate| {
-                candidate["slug"].as_str().is_some_and(|slug| usable_entry(candidate, slug))
-            }).cloned().collect::<Vec<_>>())
-            .unwrap_or_default() }),
+        None if relay_models.is_empty() => json!({
+            "models": cached_entries.clone().map(|(_, entry)| entry).collect::<Vec<_>>()
+        }),
+        None => json!({ "models": [] }),
     };
+    let cached_by_slug: HashMap<_, _> = cached_entries.collect();
     let object = root
         .as_object_mut()
         .ok_or_else(|| "managed model catalog root must be an object".to_owned())?;
+    // A hand-entered ID belongs to its relay too. Keep unrelated catalog entries.
+    let previous = object.remove(RELAY_SLUGS).unwrap_or_default();
+    let previous: HashSet<_> = previous
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
     let models = object
         .entry("models")
         .or_insert_with(|| Value::Array(Vec::new()))
         .as_array_mut()
         .ok_or_else(|| "managed model catalog models must be an array".to_owned())?;
 
-    let slug = model.trim();
-    let existing_entry = models
+    let mut seen = HashSet::new();
+    let requested: Vec<_> = std::iter::once(model.trim())
+        .chain(relay_models.iter().map(|id| id.trim()))
+        .filter(|id| !id.is_empty() && seen.insert(*id))
+        .collect();
+    models.retain(|entry| {
+        entry["slug"]
+            .as_str()
+            .is_none_or(|id| !previous.contains(id) || seen.contains(id))
+    });
+    let positions: HashMap<_, _> = models
         .iter()
-        .find(|candidate| usable_entry(candidate, slug));
-    let cached_entry = cached_root
-        .as_ref()
-        .and_then(|root| root.get("models"))
-        .and_then(Value::as_array)
-        .and_then(|models| {
-            models
-                .iter()
-                .find(|candidate| usable_entry(candidate, slug))
-        });
-    let selected = existing_entry
-        .filter(|candidate| !is_generated_entry(candidate))
-        .or(cached_entry)
-        .or(existing_entry)
-        .cloned()
-        .or_else(|| supported_entry(slug));
-    let Some(mut selected) = selected else {
-        return Ok(None);
-    };
-    if is_generated_entry(&selected) {
-        selected["description"] = json!("User-configured relay model");
-        selected["support_verbosity"] = json!(true);
+        .enumerate()
+        .filter_map(|(i, entry)| Some((entry["slug"].as_str()?.to_owned(), i)))
+        .collect();
+    let mut managed = Vec::new();
+    for slug in requested {
+        let index = positions.get(slug).copied();
+        let existing_entry = index
+            .map(|i| &models[i])
+            .filter(|entry| usable_entry(entry, slug));
+        if index.is_none()
+            || previous.contains(slug)
+            || existing_entry.is_some_and(is_generated_entry)
+        {
+            managed.push(slug);
+        }
+        let Some(mut selected) = selectable_entry(
+            slug,
+            existing_entry,
+            cached_by_slug.get(slug).copied(),
+            context_window,
+        ) else {
+            return Ok(None);
+        };
+        if slug == model.trim() {
+            selected["priority"] = json!(0);
+        }
+        if let Some(i) = index {
+            models[i] = selected;
+        } else {
+            models.push(selected);
+        }
     }
-    expand_selectable_capabilities(&mut selected);
-    selected["context_window"] = json!(context_window);
-    selected["max_context_window"] = json!(context_window);
-    selected["effective_context_window_percent"] = json!(100);
-    selected["visibility"] = json!("list");
-    if let Some(index) = models
-        .iter()
-        .position(|candidate| candidate.get("slug").and_then(Value::as_str) == Some(slug))
+    // Codex's model/list picks the first visible entry at the best priority,
+    // even when config.toml explicitly names a different default.
+    if let (Some(first), Some(selected)) = (
+        models.iter().position(is_listed),
+        models
+            .iter()
+            .position(|entry| entry["slug"] == model.trim()),
+    ) && first < selected
     {
-        models[index] = selected;
-    } else {
-        models.push(selected);
+        models[first..=selected].rotate_right(1);
+    }
+    if !managed.is_empty() {
+        object.insert(RELAY_SLUGS.to_owned(), json!(managed));
     }
 
     serde_json::to_vec_pretty(&root)
@@ -129,6 +176,95 @@ pub fn merge_model_catalog_with_window(
             })
         })
         .map_err(|error| format!("could not serialize managed model catalog: {error}"))
+}
+
+fn is_listed(entry: &Value) -> bool {
+    entry["visibility"] == "list" && entry["supported_in_api"] == true
+}
+
+/// A context-only edit must never publish a pending connection's cached models.
+pub fn update_applied_window(
+    existing: &[u8],
+    model: &str,
+    window: u64,
+) -> Result<Option<CatalogUpdate>, String> {
+    let catalog: Value = serde_json::from_slice(existing)
+        .map_err(|error| format!("managed model catalog is invalid JSON: {error}"))?;
+    let applied = catalog[RELAY_SLUGS]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    merge_relay_catalog(Some(existing), None, model, &applied, window)
+}
+
+fn selectable_entry(
+    slug: &str,
+    existing_entry: Option<&Value>,
+    cached_entry: Option<&Value>,
+    context_window: u64,
+) -> Option<Value> {
+    let mut selected = existing_entry
+        .filter(|candidate| !is_generated_entry(candidate))
+        .or(cached_entry)
+        .or(existing_entry)
+        .cloned()
+        .or_else(|| supported_entry(slug))?;
+    if is_generated_entry(&selected) {
+        selected["description"] = json!("User-configured relay model");
+        selected["support_verbosity"] = json!(true);
+    }
+    expand_selectable_capabilities(&mut selected);
+    selected["context_window"] = json!(context_window);
+    selected["max_context_window"] = json!(context_window);
+    selected["effective_context_window_percent"] = json!(100);
+    selected["visibility"] = json!("list");
+    Some(selected)
+}
+
+pub fn matches_relay_catalog(
+    catalog: &Value,
+    model: &str,
+    relay_models: &[String],
+    window: u64,
+) -> bool {
+    let mut required: HashSet<_> = relay_models.iter().map(String::as_str).collect();
+    required.insert(model);
+    let Some(entries) = catalog["models"].as_array() else {
+        return false;
+    };
+    if !entries
+        .iter()
+        .find(|entry| is_listed(entry))
+        .is_some_and(|entry| entry["slug"] == model)
+    {
+        return false;
+    }
+    if catalog[RELAY_SLUGS]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|id| !required.contains(id))
+    {
+        return false;
+    }
+    for entry in entries {
+        if let Some(id) = entry["slug"].as_str()
+            && required.remove(id)
+            && (entry["visibility"] != "list"
+                || entry["supported_in_api"] != true
+                || entry["context_window"].as_u64() != Some(window)
+                || entry["max_context_window"].as_u64() != Some(window)
+                || entry["effective_context_window_percent"] != 100
+                || !has_selectable_capabilities(entry))
+        {
+            return false;
+        }
+    }
+    required.is_empty()
 }
 
 #[cfg(test)]
@@ -311,6 +447,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replacing_relay_lists_preserves_manual_defaults_and_unrelated_entries() {
+        let external = br#"{"models":[{"slug":"external","display_name":"Keep me"}]}"#;
+        let first = merge_relay_catalog(
+            Some(external),
+            None,
+            "manual",
+            &["a".into(), "b".into(), "a".into()],
+            128_000,
+        )
+        .unwrap()
+        .unwrap();
+        let parsed: Value = serde_json::from_slice(&first.contents).unwrap();
+        assert_eq!(parsed["models"].as_array().unwrap().len(), 4);
+        assert!(matches_relay_catalog(
+            &parsed,
+            "manual",
+            &["a".into(), "b".into()],
+            128_000
+        ));
+        assert!(!matches_relay_catalog(
+            &parsed,
+            "manual",
+            &["b".into()],
+            128_000
+        ));
+
+        let next = merge_relay_catalog(
+            Some(&first.contents),
+            None,
+            "b",
+            &["b".into(), "c".into()],
+            256_000,
+        )
+        .unwrap()
+        .unwrap();
+        let parsed: Value = serde_json::from_slice(&next.contents).unwrap();
+        assert_eq!(parsed["models"][0]["display_name"], "Keep me");
+        assert_eq!(parsed["models"].as_array().unwrap().len(), 3);
+        assert!(matches_relay_catalog(
+            &parsed,
+            "b",
+            &["b".into(), "c".into()],
+            256_000
+        ));
+        let repeated = merge_relay_catalog(
+            Some(&next.contents),
+            None,
+            "b",
+            &["b".into(), "c".into()],
+            256_000,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(repeated.contents, next.contents);
+    }
+
+    #[test]
     fn selected_models_offer_images_and_every_reasoning_effort() {
         for model in ["gpt-99-test", "glm-5.3", "deepseek-v4-flash", "qwen3.8-max"] {
             let update = merge_model_catalog(None, None, model).unwrap().unwrap();
@@ -478,7 +671,9 @@ mod tests {
         assert!(update.warning.is_none());
         let parsed: Value = serde_json::from_slice(&update.contents).unwrap();
         assert_eq!(parsed["models"].as_array().unwrap().len(), 2);
-        assert_eq!(parsed["models"][1]["context_window"], 128_000);
+        assert_eq!(parsed["models"][0]["slug"], "gpt-99-test-mini");
+        assert_eq!(parsed["models"][0]["context_window"], 128_000);
+        assert_eq!(parsed["models"][1]["context_window"], 1_048_576);
     }
 
     #[test]
