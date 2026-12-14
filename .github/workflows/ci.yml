@@ -112,7 +112,9 @@ jobs:
             bundle: nsis
             target: x86_64-pc-windows-msvc
             rust_targets: x86_64-pc-windows-msvc
-            package_glob: v2/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
+            package_glob: |
+              dist/windows/*-setup.exe
+              dist/windows/*-portable.zip
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -135,13 +137,10 @@ jobs:
       - name: Build V2 native installer
         working-directory: v2/src-tauri
         run: pnpm dlx @tauri-apps/cli@2.11.4 build --target ${{ matrix.target }} --bundles ${{ matrix.bundle }}
-      - name: Verify Windows GUI executables
+      - name: Package and verify Windows installer and portable ZIP
         if: matrix.name == 'Windows'
         shell: pwsh
-        run: |
-          $installer = @(Get-ChildItem -LiteralPath v2/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis -Filter '*-setup.exe')
-          if ($installer.Count -ne 1) { throw 'Expected exactly one NSIS installer' }
-          ./scripts/check_windows_subsystem.ps1 -Path @('v2/src-tauri/target/x86_64-pc-windows-msvc/release/codex-switch.exe', $installer[0].FullName)
+        run: ./scripts/package_windows.ps1
       - name: Verify macOS universal app and disk image
         if: matrix.name == 'macOS'
         shell: bash
@@ -150,7 +149,7 @@ jobs:
           lipo "$app/Contents/MacOS/codex-switch" -verify_arch arm64 x86_64
           codesign --verify --deep --strict --verbose=2 "$app"
           hdiutil verify ${{ matrix.package_glob }}
-      - name: Upload V2 installer artifact
+      - name: Upload V2 packages
         uses: actions/upload-artifact@v4
         with:
           name: codex-switch-${{ matrix.name }}
@@ -170,13 +169,16 @@ jobs:
           pattern: codex-switch-*
           path: release
           merge-multiple: true
-      - name: Require both platform installers
+      - name: Require Windows installer, portable ZIP and macOS disk image
         shell: bash
         run: |
           shopt -s nullglob
           windows=(release/*-setup.exe)
+          portable=(release/*-portable.zip)
           macos=(release/*_universal.dmg)
           test "${#windows[@]}" -eq 1
+          test "${#portable[@]}" -eq 1
+          test "${windows[0]%-setup.exe}" = "${portable[0]%-portable.zip}"
           test "${#macos[@]}" -eq 1
       - name: Publish release
         uses: softprops/action-gh-release@v2
@@ -185,5 +187,6 @@ jobs:
           make_latest: true
           files: |
             release/*-setup.exe
+            release/*-portable.zip
             release/*_universal.dmg
           fail_on_unmatched_files: true

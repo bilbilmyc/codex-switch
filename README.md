@@ -19,7 +19,7 @@ Codex Switch 用来保存多个 API Key 中转站，并在不覆盖其他 Codex 
 
 ## 快速开始
 
-1. 从 [GitHub Releases](https://github.com/bilbilmyc/codex-switch/releases/latest) 下载当前平台的最新安装包。
+1. 从 [GitHub Releases](https://github.com/bilbilmyc/codex-switch/releases/latest) 下载对应平台的版本。Windows 可选安装版或免安装 ZIP，具体步骤见[安装与升级](#安装与升级)。
 2. 打开 Codex Switch，点击左上角的“新建中转站”。
 3. 填写接口地址和 API Key，点击“获取模型”，从下拉列表选择默认模型。填好名称后保存。如果中转站不提供模型列表，也可手动输入完整的模型 ID。
 4. 点击列表中该中转站旁的“切换”，或在详情页点击“切换到此中转站”。原配置会自动备份，不需要选择导入或覆盖。
@@ -58,10 +58,15 @@ Codex Switch 用来保存多个 API Key 中转站，并在不覆盖其他 Codex 
 
 ## 安装与升级
 
-| 平台 | 安装包 | 说明 |
+| 平台 | 下载文件 | 使用方式 |
 | --- | --- | --- |
-| Windows | x64 NSIS `.exe` | 默认按当前用户安装，不要求为所有用户安装 |
+| Windows x64 安装版 | `*-setup.exe` | 双击安装，默认安装到当前用户的 `%LOCALAPPDATA%\Codex Switch` |
+| Windows x64 免安装版 | `*-portable.zip` | 完整解压到当前用户可写且允许运行程序的目录，双击 `codex-switch.exe` |
 | macOS | Universal `.dmg` | 同时支持 Apple Silicon 与 Intel |
+
+**Windows 安装时出现 `Error opening file for writing`**，请先退出正在运行的 Codex Switch，再点“重试”。如果仍然失败，请中止安装，改用免安装版。不要点“忽略”跳过主程序。免安装版需要系统已有 [Microsoft Edge WebView2 运行时](https://developer.microsoft.com/microsoft-edge/webview2/consumer/)。
+
+**免安装版升级**时，先退出旧版，再解压新版。用同一个 Windows 账号运行两个版本时，配置和备份仍保存在 `~/.codex-switch`，Codex 配置仍在 `~/.codex`。复制解压目录不会带走这些数据。
 
 V2 沿用原有的产品名 `Codex Switch`、应用标识 `com.mayc.codex-switch` 和可执行文件名 `codex-switch`。从 V1 升级时，Windows 安装器会沿用原安装目录；macOS 可将新版 `Codex Switch.app` 拖入“应用程序”并确认替换。升级前请先退出旧版应用。
 
@@ -160,10 +165,11 @@ cd v2/src-tauri
 cargo tauri build
 ```
 
-Windows 只生成 NSIS 安装器：
+在 Windows 上，从仓库根目录用 PowerShell 7 构建 x64 安装版和免安装版。两份文件都输出到 `dist/windows/`。
 
-```bash
-cargo tauri build --bundles nsis
+```powershell
+Set-Location v2/src-tauri
+pnpm dlx @tauri-apps/cli@2.11.4 build --target x86_64-pc-windows-msvc --bundles nsis && ../../scripts/package_windows.ps1
 ```
 
 macOS 通用包需要在 macOS 上构建：
